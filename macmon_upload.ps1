@@ -32,20 +32,32 @@ $timer = [System.Diagnostics.Stopwatch]::StartNew()
 # ── CSV-Datei prüfen ──────────────────────────────────────────────────────────
 # Die CSV wurde vorher von intunes_download.ps1 erstellt.
 # Wenn sie nicht existiert, macht ein Upload keinen Sinn.
+# INTUNE_CSV_PATH ist ein einzelner Dateiname, kein Muster: daher immer -LiteralPath.
 $csvPath = $env:INTUNE_CSV_PATH
-if (-not (Test-Path $csvPath)) {
+if (-not (Test-Path -LiteralPath $csvPath -PathType Leaf)) {
     fail "Datei nicht gefunden: $csvPath. Bitte zuerst .\intunes_download.ps1 oder .\run_all.ps1 ausfuehren."
 }
 
 # Erste Zeile der CSV lesen und prüfen ob der Header wie erwartet aussieht.
 # Dadurch erkennen wir frühzeitig, wenn Intune das Format geändert hat.
-$firstLine = (Get-Content $csvPath -TotalCount 1 -Encoding UTF8).TrimEnd("`r")
+$firstLine = Get-Content -LiteralPath $csvPath -TotalCount 1 -Encoding UTF8
+if ($null -eq $firstLine -or [string]::IsNullOrWhiteSpace([string]$firstLine)) {
+    fail "CSV ist leer (kein Header): $csvPath. Bitte den Intune-Export erneut ausfuehren."
+}
+$firstLine = ([string]$firstLine).TrimEnd("`r")
 $validHeaders = @(
     'Device name,Last check-in,Wi-Fi MAC,EthernetMAC',
     'Device name,Last check-in,Wi-Fi MAC,EthernetMac'
 )
 if ($firstLine -notin $validHeaders) { fail "Unerwarteter CSV-Header: $firstLine" }
 info "CSV-Header validiert."
+
+# ── MACMON_BASE prüfen ────────────────────────────────────────────────────────
+# Basic-Auth-Zugangsdaten duerfen nur per HTTPS an eine absolute URL gehen.
+$baseUri = $null
+if (-not [System.Uri]::TryCreate($env:MACMON_BASE.Trim(), [System.UriKind]::Absolute, [ref]$baseUri) -or $baseUri.Scheme -ne 'https') {
+    fail "MACMON_BASE muss eine absolute https://-URL sein (aktuell: '$($env:MACMON_BASE)')."
+}
 
 # ── Authentifizierung vorbereiten ─────────────────────────────────────────────
 # macmon erwartet "Basic Auth": Benutzername:Passwort wird Base64-kodiert
@@ -54,102 +66,115 @@ $b64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes("$($env:MACMON_U
 $authHeaders = @{ Authorization = "Basic $b64"; Accept = 'application/json' }
 
 # Timeout aus der Konfiguration lesen, Standardwert 20 Sekunden
-$httpTimeoutSeconds = if ($env:MACMON_TIMEOUT_SECONDS -and $env:MACMON_TIMEOUT_SECONDS -match '^\d+$') { [int]$env:MACMON_TIMEOUT_SECONDS } else { 20 }
+$httpTimeoutSeconds = if ($env:MACMON_TIMEOUT_SECONDS -and $env:MACMON_TIMEOUT_SECONDS -match '^\d+$' -and [int]$env:MACMON_TIMEOUT_SECONDS -gt 0) { [int]$env:MACMON_TIMEOUT_SECONDS } else { 20 }
 
 # Zertifikatspruefung: standardmaessig AKTIVIERT (sicherer).
 # Nur mit MACMON_SKIP_CERT_CHECK=true wird -SkipCertificateCheck gesetzt.
+# Besser: die interne CA auf dem System als vertrauenswuerdig hinterlegen.
 $skipCert = ($env:MACMON_SKIP_CERT_CHECK -eq 'true')
-if ($skipCert) { info "Zertifikatspruefung deaktiviert (MACMON_SKIP_CERT_CHECK=true)." }
+if ($skipCert) { warn "Zertifikatspruefung deaktiviert (MACMON_SKIP_CERT_CHECK=true). Zugangsdaten sind so nicht gegen einen falschen Server geschuetzt." }
 
 # ── Hilfsfunktion: HTTP-Request an macmon senden ──────────────────────────────
 # Kapselt GET und POST Requests. Gibt immer ein Objekt mit StatusCode und Body zurück,
 # auch wenn ein Fehler aufgetreten ist (kein unkontrollierter Absturz).
+# - HTTP-Fehler (4xx/5xx) kommen als echte Antwort zurück (SkipHttpErrorCheck).
+# - Weiterleitungen werden NICHT verfolgt (z.B. auf eine Anmeldeseite); ein 3xx
+#   wird vom Aufrufer als Fehler behandelt.
+# - Ohne HTTP-Antwort (DNS, TLS, Timeout, ...) ist StatusCode immer 0. Es wird
+#   nie ein Statuscode aus Fehlertexten geraten.
+# Die Funktion ist eigenstaendig (alle Werte als Parameter), damit sie auch in
+# ForEach-Object -Parallel verwendet werden kann.
 function Invoke-MacmonRequest {
     param(
         [Parameter(Mandatory = $true)][ValidateSet('GET','POST')][string]$Method,
         [Parameter(Mandatory = $true)][string]$Uri,
+        [Parameter(Mandatory = $true)][hashtable]$Headers,
+        [int]$TimeoutSec = 20,
+        [bool]$SkipCert = $false,
         [string]$Body
     )
 
-    try {
-        $webParams = @{ UseBasicParsing = $true; Method = $Method; Uri = $Uri; Headers = $authHeaders; TimeoutSec = $httpTimeoutSeconds; ErrorAction = 'Stop' }
-        if ($Method -eq 'POST') { $webParams.Body = $Body; $webParams.ContentType = 'application/json; charset=utf-8' }
-        if ($skipCert) { $webParams.SkipCertificateCheck = $true }
-        $resp = Invoke-WebRequest @webParams
-        return [PSCustomObject]@{ StatusCode = [int]$resp.StatusCode; Body = [string]$resp.Content; TransportCategory = '' }
-    } catch {
-        $statusCode = 0
-        $content = ''
-
-        # PS7: HTTP-Fehler (4xx, 5xx) kommen als HttpResponseException
-        if ($_.Exception -is [Microsoft.PowerShell.Commands.HttpResponseException]) {
-            $statusCode = [int]$_.Exception.Response.StatusCode
-            $content = $_.ErrorDetails.Message
-        } else {
-            # Netzwerkfehler (kein Server erreichbar, Timeout, ...)
-            $content = [string]$_.Exception.Message
-            if ($content -match '\((\d{3})\)') { $statusCode = [int]$Matches[1] }
-        }
-
-        # macmon gibt bei "nicht gefunden" manchmal einen speziellen Fehlercode zurück
-        if ($statusCode -eq 0 -and $content -match '"code"\s*:\s*1010|not found') { $statusCode = 404 }
-
-        # Transport-Fehler genauer klassifizieren (DNS, TLS, Timeout, Refused, Network)
-        $transportCategory = ''
-        if ($statusCode -eq 0) {
-            $ex = $_.Exception
-            $inner = $ex.InnerException
-            $socketEx = if ($inner -is [System.Net.Sockets.SocketException]) { $inner }
-                        elseif ($inner -and $inner.InnerException -is [System.Net.Sockets.SocketException]) { $inner.InnerException }
-                        else { $null }
-
-            if ($ex -is [System.Threading.Tasks.TaskCanceledException] -or
-                $ex -is [System.OperationCanceledException] -or
-                $content -match 'Timeout|timed out|TaskCanceledException') {
-                $transportCategory = 'Timeout'
-            }
-            elseif ($socketEx -and $socketEx.SocketErrorCode -in @('HostNotFound','NoData')) {
-                $transportCategory = 'DNS'
-            }
-            elseif ($content -match 'No such host|Name or service not known|resolve|DNS|getaddrinfo') {
-                $transportCategory = 'DNS'
-            }
-            elseif ($socketEx -and $socketEx.SocketErrorCode -eq 'ConnectionRefused') {
-                $transportCategory = 'Refused'
-            }
-            elseif ($content -match 'Connection refused|actively refused|No connection could be made') {
-                $transportCategory = 'Refused'
-            }
-            elseif ($inner -is [System.Security.Authentication.AuthenticationException] -or
-                    ($inner -and $inner.InnerException -is [System.Security.Authentication.AuthenticationException]) -or
-                    $content -match 'SSL|TLS|certificate|secure channel|trust relationship') {
-                $transportCategory = 'TLS'
-            }
-            else {
-                $transportCategory = 'Network'
-            }
-        }
-
-        return [PSCustomObject]@{ StatusCode = $statusCode; Body = $content; TransportCategory = $transportCategory }
+    $webParams = @{
+        UseBasicParsing    = $true
+        Method             = $Method
+        Uri                = $Uri
+        Headers            = $Headers
+        TimeoutSec         = $TimeoutSec
+        MaximumRedirection = 0
+        SkipHttpErrorCheck = $true
+        # Nicht abbrechen: bei einem 3xx liefert PowerShell die Antwort UND einen Fehler.
+        ErrorAction        = 'SilentlyContinue'
+        ErrorVariable      = 'reqErrors'
     }
+    if ($Method -eq 'POST') { $webParams.Body = $Body; $webParams.ContentType = 'application/json; charset=utf-8' }
+    if ($SkipCert) { $webParams.SkipCertificateCheck = $true }
+    $reqErrors = $null
+    $resp = $null
+    try { $resp = Invoke-WebRequest @webParams } catch { $reqErrors = @($_) }
+
+    # Es gab eine echte HTTP-Antwort (auch 3xx/4xx/5xx) → deren Status verwenden.
+    if ($resp -and $resp.StatusCode) {
+        return [PSCustomObject]@{ StatusCode = [int]$resp.StatusCode; Body = [string]$resp.Content; TransportCategory = '' }
+    }
+
+    # Keine HTTP-Antwort → Transportfehler, Status bleibt 0.
+    $ex = if ($reqErrors -and $reqErrors[0].Exception) { $reqErrors[0].Exception } else { [System.Exception]::new('Keine Antwort erhalten') }
+    $content = [string]$ex.Message
+    $inner = $ex.InnerException
+    $socketEx = if ($inner -is [System.Net.Sockets.SocketException]) { $inner }
+                elseif ($inner -and $inner.InnerException -is [System.Net.Sockets.SocketException]) { $inner.InnerException }
+                else { $null }
+
+    # Transport-Fehler genauer klassifizieren (DNS, TLS, Timeout, Refused, Network)
+    $transportCategory = 'Network'
+    if ($ex -is [System.Threading.Tasks.TaskCanceledException] -or
+        $ex -is [System.OperationCanceledException] -or
+        $content -match 'Timeout|timed out|TaskCanceledException') {
+        $transportCategory = 'Timeout'
+    }
+    elseif (($socketEx -and $socketEx.SocketErrorCode -in @('HostNotFound','NoData')) -or
+            $content -match 'No such host|Name or service not known|resolve|DNS|getaddrinfo') {
+        $transportCategory = 'DNS'
+    }
+    elseif (($socketEx -and $socketEx.SocketErrorCode -eq 'ConnectionRefused') -or
+            $content -match 'Connection refused|actively refused|No connection could be made') {
+        $transportCategory = 'Refused'
+    }
+    elseif ($inner -is [System.Security.Authentication.AuthenticationException] -or
+            ($inner -and $inner.InnerException -is [System.Security.Authentication.AuthenticationException]) -or
+            $content -match 'SSL|TLS|certificate|secure channel|trust relationship') {
+        $transportCategory = 'TLS'
+    }
+
+    return [PSCustomObject]@{ StatusCode = 0; Body = $content; TransportCategory = $transportCategory }
 }
+
+# Funktionsdefinition als Text, damit die parallelen Runspaces dieselbe Logik nutzen.
+$macmonRequestDef = ${function:Invoke-MacmonRequest}.ToString()
 
 # ── Hilfsfunktion: MAC-Adresse normalisieren ──────────────────────────────────
 # Intune liefert MACs in verschiedenen Formaten (z.B. "AA:BB:CC:DD:EE:FF" oder "AABBCCDDEEFF").
 # macmon erwartet das Format "AA-BB-CC-DD-EE-FF".
-# Diese Funktion entfernt alle Trennzeichen, prüft ob 12 Hex-Zeichen übrig bleiben,
-# und formatiert sie dann mit Bindestrichen.
+# Diese Funktion prüft das komplette Format, entfernt dann die Trennzeichen
+# und formatiert die MAC mit Bindestrichen.
 function Normalize-Mac {
     param([string]$InputText)
-    $clean = (($InputText | ForEach-Object { $_ }) -replace '[^0-9a-fA-F]', '').ToUpper()
-    if ($clean.Length -ne 12) { return '' }  # Ungültige MAC → leer zurückgeben
+    if ([string]::IsNullOrWhiteSpace($InputText)) { return '' }
+    $trimmed = $InputText.Trim()
+    # Nur bekannte Formate akzeptieren, damit aus kaputten Eingaben (z.B. mit einem
+    # stray 'G') keine andere, gueltig aussehende MAC entsteht:
+    # AABBCCDDEEFF, AA:BB:CC:DD:EE:FF, AA-BB-CC-DD-EE-FF, AABB.CCDD.EEFF
+    if ($trimmed -notmatch '^(?:[0-9A-Fa-f]{12}|[0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5}|[0-9A-Fa-f]{2}(?:-[0-9A-Fa-f]{2}){5}|[0-9A-Fa-f]{4}(?:\.[0-9A-Fa-f]{4}){2})$') {
+        return ''  # Ungültige MAC → leer zurückgeben
+    }
+    $clean = ($trimmed -replace '[^0-9a-fA-F]', '').ToUpper()
     return $clean -replace '^(.{2})(.{2})(.{2})(.{2})(.{2})(.{2})$', '$1-$2-$3-$4-$5-$6'
 }
 
 # ── CSV einlesen und MAC-Adressen sammeln ─────────────────────────────────────
 # Alle Zeilen der CSV werden durchlaufen. Pro Gerät gibt es bis zu zwei MACs:
 # eine für WLAN und eine für Ethernet. Doppelte MACs werden übersprungen.
-$csvData = Import-Csv -Path $csvPath -Encoding UTF8
+$csvData = Import-Csv -LiteralPath $csvPath -Encoding UTF8
 info "Import gestartet. Quelle: $csvPath"
 
 $macList    = [System.Collections.ArrayList]::new()
@@ -191,12 +216,12 @@ if ($totalMacs -eq 0) {
     if ($keepCsv) {
         info "CSV beibehalten (KEEP_INTUNE_CSV=true): $csvPath"
     } else {
-        Remove-Item $csvPath -Force
+        Remove-Item -LiteralPath $csvPath -Force
         info "CSV geloescht: $csvPath"
     }
     $timer.Stop()
     info "Laufzeit gesamt: $([math]::Round($timer.Elapsed.TotalSeconds, 1))s"
-    exit 0
+    return
 }
 
 # ── Optionaler Login-Check ────────────────────────────────────────────────────
@@ -205,13 +230,15 @@ if ($totalMacs -eq 0) {
 $performLoginCheck = ($env:MACMON_LOGIN_CHECK -eq 'true')
 if ($performLoginCheck) {
     info "Pruefe API-Login bei macmon..."
-    $login = Invoke-MacmonRequest -Method GET -Uri $env:MACMON_BASE
+    $login = Invoke-MacmonRequest -Method GET -Uri $baseUri.AbsoluteUri -Headers $authHeaders -TimeoutSec $httpTimeoutSeconds -SkipCert $skipCert
     if ($login.StatusCode -in 401, 403) { fail "Authentifizierung bei macmon fehlgeschlagen (HTTP $($login.StatusCode))." }
+    if ($login.StatusCode -ge 300 -and $login.StatusCode -lt 400) { fail "MacMon API leitet weiter (HTTP $($login.StatusCode)). MACMON_BASE pruefen; Weiterleitungen werden nicht verfolgt." }
     if ($login.StatusCode -eq 0 -or $login.StatusCode -ge 500) {
         $categoryHint = if ($login.TransportCategory) { " [$($login.TransportCategory)]" } else { '' }
         fail "MacMon API derzeit nicht gesund (HTTP $($login.StatusCode))$categoryHint. Lauf wird vor Parallelphase abgebrochen. Details: $($login.Body)"
     }
-    if ($login.StatusCode -in 200, 404) { info "API-Login erfolgreich." } else { info "API-Antwort auf Login-Check: HTTP $($login.StatusCode)" }
+    if ($login.StatusCode -ge 200 -and $login.StatusCode -lt 300) { info "API-Login erfolgreich (HTTP $($login.StatusCode))." }
+    else { warn "API erreichbar, Login aber nicht bestaetigt (HTTP $($login.StatusCode)). MACMON_BASE pruefen." }
 } else {
     info "Login-Precheck deaktiviert (MACMON_LOGIN_CHECK != true) -> starte direkt mit MAC-Pruefung."
 }
@@ -223,77 +250,27 @@ if ($performLoginCheck) {
 #
 # PS7-Feature: ForEach-Object -Parallel ersetzt den komplexen Runspace-Pool-Code aus PS5.
 # Variablen aus dem äußeren Scope werden mit "$using:Variablenname" übergeben.
-$parallelLimit  = if ($env:MACMON_PARALLEL) { [int]$env:MACMON_PARALLEL } else { 20 }
+$parallelLimit  = if ($env:MACMON_PARALLEL -match '^\d+$' -and [int]$env:MACMON_PARALLEL -gt 0) { [int]$env:MACMON_PARALLEL } else { 20 }
 info "Starte parallele Verarbeitung mit max $parallelLimit gleichzeitigen Requests..."
 
-$macmonBase     = $env:MACMON_BASE
+$macmonBase     = $baseUri.AbsoluteUri.TrimEnd('/')
 $timeoutSeconds = $httpTimeoutSeconds
 
 $checkResults = $macList | ForEach-Object -Parallel {
+    ${function:Invoke-MacmonRequest} = $using:macmonRequestDef
     $entry = $_
     $uri   = "$using:macmonBase/$($entry.Mac)"  # z.B. https://macmon/api/v1.1/endpoints/AA-BB-CC-DD-EE-FF
 
-    try {
-        $webParams = @{ UseBasicParsing = $true; Method = 'Get'; Uri = $uri; Headers = $using:authHeaders; TimeoutSec = $using:timeoutSeconds; ErrorAction = 'Stop' }
-        if ($using:skipCert) { $webParams.SkipCertificateCheck = $true }
-        $resp = Invoke-WebRequest @webParams
-        # HTTP 200 → MAC existiert bereits
-        [PSCustomObject]@{ MacEntry = $entry; StatusCode = [int]$resp.StatusCode; Body = $resp.Content; Action = 'exists'; TransportCategory = '' }
-    } catch {
-        $statusCode = 0
-        $content    = ''
+    $r = Invoke-MacmonRequest -Method GET -Uri $uri -Headers $using:authHeaders -TimeoutSec $using:timeoutSeconds -SkipCert $using:skipCert
 
-        if ($_.Exception -is [Microsoft.PowerShell.Commands.HttpResponseException]) {
-            $statusCode = [int]$_.Exception.Response.StatusCode
-            $content    = $_.ErrorDetails.Message
-        } else {
-            $content = [string]$_.Exception.Message
-            if ($content -match '\((\d{3})\)') { $statusCode = [int]$Matches[1] }
-            elseif ($content -match '\b([1-5]\d{2})\b') { $statusCode = [int]$Matches[1] }
-        }
-
-        if ($statusCode -eq 0 -and $content -match '"code"\s*:\s*1010|not found') { $statusCode = 404 }
-
-        # Transport-Fehler genauer klassifizieren
-        $transportCategory = ''
-        if ($statusCode -eq 0) {
-            $ex = $_.Exception
-            $inner = $ex.InnerException
-            $socketEx = if ($inner -is [System.Net.Sockets.SocketException]) { $inner }
-                        elseif ($inner -and $inner.InnerException -is [System.Net.Sockets.SocketException]) { $inner.InnerException }
-                        else { $null }
-
-            if ($ex -is [System.Threading.Tasks.TaskCanceledException] -or
-                $ex -is [System.OperationCanceledException] -or
-                $content -match 'Timeout|timed out|TaskCanceledException') {
-                $transportCategory = 'Timeout'
-            }
-            elseif ($socketEx -and $socketEx.SocketErrorCode -in @('HostNotFound','NoData')) {
-                $transportCategory = 'DNS'
-            }
-            elseif ($content -match 'No such host|Name or service not known|resolve|DNS|getaddrinfo') {
-                $transportCategory = 'DNS'
-            }
-            elseif ($socketEx -and $socketEx.SocketErrorCode -eq 'ConnectionRefused') {
-                $transportCategory = 'Refused'
-            }
-            elseif ($content -match 'Connection refused|actively refused|No connection could be made') {
-                $transportCategory = 'Refused'
-            }
-            elseif ($inner -is [System.Security.Authentication.AuthenticationException] -or
-                    ($inner -and $inner.InnerException -is [System.Security.Authentication.AuthenticationException]) -or
-                    $content -match 'SSL|TLS|certificate|secure channel|trust relationship') {
-                $transportCategory = 'TLS'
-            }
-            else {
-                $transportCategory = 'Network'
-            }
-        }
-
-        # HTTP 404 → MAC unbekannt → muss angelegt werden. Alles andere → Fehler.
-        $action = if ($statusCode -eq 404) { 'create' } else { 'error' }
-        [PSCustomObject]@{ MacEntry = $entry; StatusCode = $statusCode; Body = $content; Action = $action; TransportCategory = $transportCategory }
-    }
+    # HTTP 200 → MAC existiert bereits.
+    # Nur eine echte HTTP-404-Antwort (oder macmon-Fehlercode 1010 in einer echten
+    # Antwort) bedeutet "unbekannt" → anlegen. Alles andere (auch Weiterleitungen
+    # und Transportfehler mit Status 0) → Fehler.
+    $action = if ($r.StatusCode -eq 200) { 'exists' }
+              elseif ($r.StatusCode -eq 404 -or ($r.StatusCode -ge 400 -and $r.Body -match '"code"\s*:\s*1010\b')) { 'create' }
+              else { 'error' }
+    [PSCustomObject]@{ MacEntry = $entry; StatusCode = $r.StatusCode; Body = $r.Body; Action = $action; TransportCategory = $r.TransportCategory }
 } -ThrottleLimit $parallelLimit
 
 # ── Ergebnisse der Prüfung auswerten ─────────────────────────────────────────
@@ -354,73 +331,21 @@ if ($toCreate.Count -gt 0) {
     info "Lege $($toCreate.Count) neue Endpunkte an..."
 
     $createResults = $toCreate | ForEach-Object -Parallel {
+        ${function:Invoke-MacmonRequest} = $using:macmonRequestDef
         $entry   = $_
         # JSON-Objekt mit MAC, Status "aktiv" und einem Kommentar (Gerätename + Typ)
         $payload = @{ mac = $entry.Mac; active = $true; comment = "$($entry.DeviceName) ($($entry.MacType))" } | ConvertTo-Json -Compress
 
-        try {
-            # POST an die macmon-API → neuen Endpunkt anlegen
-            $webParams = @{ UseBasicParsing = $true; Method = 'Post'; Uri = $using:macmonBase; Headers = $using:authHeaders; Body = $payload; ContentType = 'application/json; charset=utf-8'; TimeoutSec = $using:timeoutSeconds; ErrorAction = 'Stop' }
-            if ($using:skipCert) { $webParams.SkipCertificateCheck = $true }
-            $resp = Invoke-WebRequest @webParams
-            [PSCustomObject]@{ MacEntry = $entry; StatusCode = [int]$resp.StatusCode; Body = $resp.Content; Success = $true; TransportCategory = '' }
-        } catch {
-            $statusCode = 0
-            $content    = ''
-
-            if ($_.Exception -is [Microsoft.PowerShell.Commands.HttpResponseException]) {
-                $statusCode = [int]$_.Exception.Response.StatusCode
-                $content    = $_.ErrorDetails.Message
-            } else {
-                $content = [string]$_.Exception.Message
-                if ($content -match '\((\d{3})\)') { $statusCode = [int]$Matches[1] }
-                elseif ($content -match '\b([1-5]\d{2})\b') { $statusCode = [int]$Matches[1] }
-            }
-
-            # Transport-Fehler genauer klassifizieren
-            $transportCategory = ''
-            if ($statusCode -eq 0) {
-                $ex = $_.Exception
-                $inner = $ex.InnerException
-                $socketEx = if ($inner -is [System.Net.Sockets.SocketException]) { $inner }
-                            elseif ($inner -and $inner.InnerException -is [System.Net.Sockets.SocketException]) { $inner.InnerException }
-                            else { $null }
-
-                if ($ex -is [System.Threading.Tasks.TaskCanceledException] -or
-                    $ex -is [System.OperationCanceledException] -or
-                    $content -match 'Timeout|timed out|TaskCanceledException') {
-                    $transportCategory = 'Timeout'
-                }
-                elseif ($socketEx -and $socketEx.SocketErrorCode -in @('HostNotFound','NoData')) {
-                    $transportCategory = 'DNS'
-                }
-                elseif ($content -match 'No such host|Name or service not known|resolve|DNS|getaddrinfo') {
-                    $transportCategory = 'DNS'
-                }
-                elseif ($socketEx -and $socketEx.SocketErrorCode -eq 'ConnectionRefused') {
-                    $transportCategory = 'Refused'
-                }
-                elseif ($content -match 'Connection refused|actively refused|No connection could be made') {
-                    $transportCategory = 'Refused'
-                }
-                elseif ($inner -is [System.Security.Authentication.AuthenticationException] -or
-                        ($inner -and $inner.InnerException -is [System.Security.Authentication.AuthenticationException]) -or
-                        $content -match 'SSL|TLS|certificate|secure channel|trust relationship') {
-                    $transportCategory = 'TLS'
-                }
-                else {
-                    $transportCategory = 'Network'
-                }
-            }
-
-            [PSCustomObject]@{ MacEntry = $entry; StatusCode = $statusCode; Body = $content; Success = $false; TransportCategory = $transportCategory }
-        }
+        # POST an die macmon-API → neuen Endpunkt anlegen
+        $r = Invoke-MacmonRequest -Method POST -Uri $using:macmonBase -Headers $using:authHeaders -Body $payload -TimeoutSec $using:timeoutSeconds -SkipCert $using:skipCert
+        $success = ($r.StatusCode -in 200, 201)
+        [PSCustomObject]@{ MacEntry = $entry; StatusCode = $r.StatusCode; Body = $r.Body; Success = $success; TransportCategory = $r.TransportCategory }
     } -ThrottleLimit $parallelLimit
 
     # Ergebnisse des Anlegens auswerten
     foreach ($result in $createResults) {
         $entry = $result.MacEntry
-        if ($result.Success -or $result.StatusCode -in 200, 201) {
+        if ($result.Success) {
             $createdCount++
             info "[$($entry.MacType)] Angelegt: $($entry.Mac)"
         } elseif ($result.StatusCode -eq 409) {
@@ -473,7 +398,7 @@ if ($errorCount -eq 0) {
     if ($keepCsv) {
         info "CSV beibehalten (KEEP_INTUNE_CSV=true): $csvPath"
     } else {
-        Remove-Item $csvPath -Force
+        Remove-Item -LiteralPath $csvPath -Force
         info "CSV geloescht: $csvPath"
     }
     $timer.Stop()
@@ -485,7 +410,7 @@ if ($errorCount -eq 0) {
     $failedFile = Join-Path $env:FAILED_DIR "intune_devices_failed_$timestamp.csv"
 
     try {
-        Copy-Item $csvPath $failedFile
+        Copy-Item -LiteralPath $csvPath -Destination $failedFile
         err "Upload war nicht vollstaendig erfolgreich."
         err "CSV zur Analyse gespeichert unter: $failedFile"
     } catch {
@@ -496,5 +421,6 @@ if ($errorCount -eq 0) {
     $timer.Stop()
     err "Laufzeit bis Fehler: $([math]::Round($timer.Elapsed.TotalSeconds, 1))s"
 
-    exit 1
+    # Abbrechender Fehler statt 'exit 1', damit run_all.ps1 nicht "Fertig" meldet.
+    throw "Upload war nicht vollstaendig erfolgreich ($errorCount Fehler)."
 }

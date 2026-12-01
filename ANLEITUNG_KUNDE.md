@@ -24,26 +24,11 @@ Diese Anleitung beschreibt die Einrichtung und den Betrieb der Pipeline:
 
 ### 2.1 System
 
-- **Windows PowerShell 5.1**
-- **Azure CLI** (`az`)
-
-### 2.2 Azure CLI installieren
-
-**Option A: winget**
-
-```powershell
-winget install --id Microsoft.AzureCLI -e
-```
-
-**Option B: MSI-Installer**
-
-1. Download: https://aka.ms/installazurecliwindows
-2. MSI als Administrator ausführen
-3. Neues Terminal öffnen und prüfen:
-
-```powershell
-az version
-```
+- **PowerShell 7.1+** (`pwsh`)
+- Eine Azure CLI ist **nicht** nötig. Die Skripte holen das Graph-Token selbst
+  (Client-Credentials mit `AZURE_CLIENT_ID`, `AZURE_TENANT_ID`, `AZURE_CLIENT_SECRET`).
+- Der MacMon-Server muss per **HTTPS** erreichbar sein (`MACMON_BASE` beginnt mit `https://`).
+  Bei einem internen Zertifikat die interne CA auf dem Rechner als vertrauenswürdig hinterlegen.
 
 ---
 
@@ -187,10 +172,6 @@ Die Anzahl gleichzeitiger Requests wird über `MACMON_PARALLEL` gesteuert.
 
 ## 8) Typische Fehler
 
-### `az: command not found`
-
-→ Azure CLI installieren, Terminal neu starten
-
 ### `AADSTS7000215 Invalid client secret`
 
 → **Secret Value** statt Secret-ID in `AZURE_CLIENT_SECRET` eintragen
@@ -211,13 +192,12 @@ Test-NetConnection srv-macmon.example.com -Port 443
 
 ## 9) Erstinbetriebnahme
 
-1. Azure CLI installieren: `az version`
-2. `pipeline_settings.env` befüllen
-3. Graph-Berechtigungen + Admin Consent prüfen
-4. MacMon-API-User testen
-5. `FIRST_RUN="true"` setzen
-6. `.\run_all.ps1` starten
-7. Nach Erstlauf: `FIRST_RUN="false"` setzen
+1. `pipeline_settings.env` befüllen
+2. Graph-Berechtigungen + Admin Consent prüfen
+3. MacMon-API-User testen (`pwsh -File .\preflight_diagnose.ps1`)
+4. `FIRST_RUN="true"` setzen
+5. `.\run_all.ps1` starten
+6. Nach Erstlauf: `FIRST_RUN="false"` setzen
 
 ---
 
@@ -233,7 +213,7 @@ HOURS_DEFAULT="24"
 Task Scheduler Befehl:
 
 ```
-powershell -NoProfile -ExecutionPolicy Bypass -File "C:\Pfad\run_all.ps1"
+pwsh -NoProfile -ExecutionPolicy Bypass -File "C:\Pfad\run_all.ps1"
 ```
 
 ---

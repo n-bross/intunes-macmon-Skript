@@ -3,6 +3,9 @@ $ErrorActionPreference = 'Stop'
 
 $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Definition
 Set-Location $scriptDir
+# Nur fuer die Graph-Hilfsfunktionen (Connect-Graph, Invoke-GraphGet); Fehler
+# werden hier abgefangen und auf die Exit-Codes dieses Skripts abgebildet.
+. "$scriptDir\common.ps1"
 
 $configFile = if ($env:CONFIG_FILE) { $env:CONFIG_FILE } else { Join-Path $scriptDir 'pipeline_settings.env' }
 
@@ -31,12 +34,6 @@ $EXIT_API = 50
 $EXIT_GRAPH = 60
 $EXIT_DATA = 70
 $EXIT_STRESS = 80
-
-$stressRequests = if ($env:DIAG_STRESS_REQUESTS -and $env:DIAG_STRESS_REQUESTS -match '^\d+$') { [int]$env:DIAG_STRESS_REQUESTS } else { 20 }
-$stressParallel = if ($env:DIAG_STRESS_PARALLEL -and $env:DIAG_STRESS_PARALLEL -match '^\d+$') { [int]$env:DIAG_STRESS_PARALLEL } else { 10 }
-$stressTimeoutSeconds = if ($env:DIAG_STRESS_TIMEOUT_SECONDS -and $env:DIAG_STRESS_TIMEOUT_SECONDS -match '^\d+$') { [int]$env:DIAG_STRESS_TIMEOUT_SECONDS } else { 12 }
-$stressFailThresholdPct = if ($env:DIAG_STRESS_FAIL_THRESHOLD_PCT -and $env:DIAG_STRESS_FAIL_THRESHOLD_PCT -match '^\d+$') { [int]$env:DIAG_STRESS_FAIL_THRESHOLD_PCT } else { 20 }
-$diagWarnEthMissingPct = if ($env:DIAG_WARN_ETH_MISSING_PCT -and $env:DIAG_WARN_ETH_MISSING_PCT -match '^\d+$') { [int]$env:DIAG_WARN_ETH_MISSING_PCT } else { 90 }
 
 $summary = [System.Collections.ArrayList]::new()
 
@@ -74,11 +71,11 @@ function Stop-WithCode {
 function Import-ConfigFile {
     param([string]$Path)
 
-    if (-not (Test-Path $Path)) {
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
         Stop-WithCode -Code $EXIT_CONFIG -Name 'Config' -Message "Konfiguration nicht gefunden: $Path"
     }
 
-    Get-Content $Path | ForEach-Object {
+    Get-Content -LiteralPath $Path | ForEach-Object {
         if ($_ -match '^\s*([A-Za-z_]\w*)\s*=\s*"?([^"]*)"?\s*$') {
             Set-Item -Path "env:$($Matches[1])" -Value $Matches[2]
         }
@@ -97,39 +94,48 @@ function Test-TlsMessage {
     return ($Message -match 'SSL|TLS|secure channel|trust relationship|zertifikat|certificate|Authentication failed')
 }
 
-function Invoke-Az {
-    param([string[]]$AzArgs)
-
-    $azCmd = Get-Command az -ErrorAction SilentlyContinue
-    if (-not $azCmd) {
-        return [PSCustomObject]@{ Success = $false; Output = 'Azure CLI (az) nicht gefunden.' }
+# Liest eine ganzzahlige Einstellung mit Standardwert und Bereich.
+# Ungueltige Werte brechen mit Exit-Code 10 (Config) ab.
+function Get-IntSetting {
+    param([string]$Name, [int]$Default, [int]$Min, [int]$Max)
+    $raw = [string](Get-Item -Path "env:$Name" -ErrorAction SilentlyContinue).Value
+    if ([string]::IsNullOrWhiteSpace($raw)) { return $Default }
+    $value = 0
+    if ($raw.Trim() -notmatch '^\d+$' -or -not [int]::TryParse($raw.Trim(), [ref]$value) -or $value -lt $Min -or $value -gt $Max) {
+        Stop-WithCode -Code $EXIT_CONFIG -Name 'Config' -Message "$Name muss eine Ganzzahl zwischen $Min und $Max sein (aktuell: '$raw')"
     }
-
-    $output = & $azCmd.Source @AzArgs 2>&1
-    $ok = ($LASTEXITCODE -eq 0)
-    return [PSCustomObject]@{ Success = $ok; Output = ($output | Out-String).Trim() }
+    return $value
 }
 
-function Invoke-MacmonLogin {
+# Gleiches Erfolgskriterium fuer Login-Check und Stresstest:
+# 2xx = Login bestaetigt; 404 = Server antwortet, Login aber nicht bestaetigt.
+# Alles andere (0, 3xx, 401/403, 429, 5xx, ...) gilt als Fehler.
+function Test-MacmonAnswered {
+    param([int]$StatusCode)
+    return (($StatusCode -ge 200 -and $StatusCode -lt 300) -or $StatusCode -eq 404)
+}
+
+# HTTP-Probe ohne Weiterleitungen. Liefert den echten HTTP-Status (auch 3xx/4xx/5xx)
+# oder StatusCode 0, wenn keine HTTP-Antwort kam. Kein Raten aus Fehlertexten.
+function Invoke-HttpProbe {
     param(
+        [string]$Method = 'Get',
         [string]$Uri,
-        [hashtable]$Headers,
-        [int]$TimeoutSec
+        [hashtable]$Headers = @{},
+        [int]$TimeoutSec = 10,
+        [bool]$SkipCert = $false
     )
 
-    try {
-        $resp = Invoke-WebRequest -UseBasicParsing -SkipCertificateCheck -Method Get -Uri $Uri -Headers $Headers -TimeoutSec $TimeoutSec -ErrorAction Stop
+    $webParams = @{ UseBasicParsing = $true; Method = $Method; Uri = $Uri; Headers = $Headers; TimeoutSec = $TimeoutSec; MaximumRedirection = 0; SkipHttpErrorCheck = $true; ErrorAction = 'SilentlyContinue'; ErrorVariable = 'probeErrors' }
+    if ($SkipCert) { $webParams.SkipCertificateCheck = $true }
+    $probeErrors = $null
+    $resp = $null
+    try { $resp = Invoke-WebRequest @webParams } catch { $probeErrors = @($_) }
+    if ($resp -and $resp.StatusCode) {
         return [PSCustomObject]@{ StatusCode = [int]$resp.StatusCode; Message = '' }
-    } catch {
-        $statusCode = 0
-        $msg = [string]$_.Exception.Message
-        if ($_.Exception -is [Microsoft.PowerShell.Commands.HttpResponseException]) {
-            $statusCode = [int]$_.Exception.Response.StatusCode
-        } elseif ($msg -match '\((\d{3})\)') {
-            $statusCode = [int]$Matches[1]
-        }
-        return [PSCustomObject]@{ StatusCode = $statusCode; Message = $msg }
     }
+    $msg = if ($probeErrors -and $probeErrors[0].Exception) { [string]$probeErrors[0].Exception.Message } else { 'Keine Antwort erhalten' }
+    return [PSCustomObject]@{ StatusCode = 0; Message = $msg }
 }
 
 Write-Host '=== Preflight Diagnose Start ===' -ForegroundColor Cyan
@@ -142,15 +148,29 @@ foreach ($k in $requiredEnv) {
         Stop-WithCode -Code $EXIT_CONFIG -Name 'Config' -Message "Pflichtvariable fehlt oder leer: $k"
     }
 }
+
+# Diagnose-Einstellungen erst NACH dem Laden der Konfiguration lesen.
+$stressRequests         = Get-IntSetting -Name 'DIAG_STRESS_REQUESTS'           -Default 20 -Min 0 -Max 1000
+$stressParallel         = Get-IntSetting -Name 'DIAG_STRESS_PARALLEL'           -Default 10 -Min 1 -Max 100
+$stressTimeoutSeconds   = Get-IntSetting -Name 'DIAG_STRESS_TIMEOUT_SECONDS'    -Default 12 -Min 1 -Max 600
+$stressFailThresholdPct = Get-IntSetting -Name 'DIAG_STRESS_FAIL_THRESHOLD_PCT' -Default 20 -Min 0 -Max 100
+$diagWarnEthMissingPct  = Get-IntSetting -Name 'DIAG_WARN_ETH_MISSING_PCT'      -Default 90 -Min 0 -Max 100
+
+# MACMON_BASE muss eine absolute HTTPS-URL sein (Basic-Auth nie im Klartext).
+$uriObj = $null
+if (-not [System.Uri]::TryCreate($env:MACMON_BASE.Trim(), [System.UriKind]::Absolute, [ref]$uriObj) -or $uriObj.Scheme -ne 'https') {
+    Stop-WithCode -Code $EXIT_CONFIG -Name 'Config' -Message "MACMON_BASE muss eine absolute https://-URL sein: $($env:MACMON_BASE)"
+}
+$hostName = $uriObj.Host
+$port     = $uriObj.Port
+$macmonUri = $uriObj.AbsoluteUri
+
+# Wie im Uploader: Zertifikate werden geprueft, ausser MACMON_SKIP_CERT_CHECK=true.
+$skipCert = ($env:MACMON_SKIP_CERT_CHECK -eq 'true')
+
 Write-Check -Status 'OK' -Name 'Config' -Message 'Konfiguration und Pflichtvariablen sind gesetzt.'
 
-# Check 2: DNS + Port 443
-try {
-    $uriObj = [System.Uri]$env:MACMON_BASE
-    $hostName = $uriObj.Host
-} catch {
-    Stop-WithCode -Code $EXIT_CONFIG -Name 'Config' -Message "MACMON_BASE ist keine gueltige URL: $($env:MACMON_BASE)"
-}
+# Check 2: DNS + Port
 
 try {
     [void][System.Net.Dns]::GetHostAddresses($hostName)
@@ -158,35 +178,38 @@ try {
     Stop-WithCode -Code $EXIT_NETWORK -Name 'Network' -Message "DNS-Aufloesung fehlgeschlagen fuer $hostName"
 }
 
-$tnc = Test-NetConnection -ComputerName $hostName -Port 443 -WarningAction SilentlyContinue
+$tnc = Test-NetConnection -ComputerName $hostName -Port $port -WarningAction SilentlyContinue
 if (-not $tnc.TcpTestSucceeded) {
-    Stop-WithCode -Code $EXIT_NETWORK -Name 'Network' -Message "Port 443 nicht erreichbar fuer $hostName"
+    Stop-WithCode -Code $EXIT_NETWORK -Name 'Network' -Message "Port $port nicht erreichbar fuer $hostName"
 }
-Write-Check -Status 'OK' -Name 'Network' -Message "DNS und Port 443 erreichbar fuer $hostName"
+Write-Check -Status 'OK' -Name 'Network' -Message "DNS und Port $port erreichbar fuer $hostName"
 
 # Check 3: TLS/HTTPS handshake
-try {
-    $null = Invoke-WebRequest -UseBasicParsing -SkipCertificateCheck -Method Head -Uri $env:MACMON_BASE -TimeoutSec 10 -ErrorAction Stop
-} catch {
-    if ($_.Exception -is [Microsoft.PowerShell.Commands.HttpResponseException]) {
-        # TLS ok, HTTP status may still be 401/403/404
-    } else {
-        $msg = [string]$_.Exception.Message
-        if (Test-TlsMessage -Message $msg) {
-            Stop-WithCode -Code $EXIT_TLS -Name 'TLS' -Message "TLS/HTTPS Fehler: $msg"
-        }
-        Stop-WithCode -Code $EXIT_NETWORK -Name 'Network' -Message "HTTPS Verbindung fehlgeschlagen: $msg"
+# Jede HTTP-Antwort (auch 401/403/404) heisst: TLS-Handshake hat geklappt.
+$head = Invoke-HttpProbe -Method 'Head' -Uri $macmonUri -TimeoutSec 10 -SkipCert $skipCert
+if ($head.StatusCode -eq 0) {
+    if (Test-TlsMessage -Message $head.Message) {
+        Stop-WithCode -Code $EXIT_TLS -Name 'TLS' -Message "TLS/HTTPS Fehler: $($head.Message)"
     }
+    Stop-WithCode -Code $EXIT_NETWORK -Name 'Network' -Message "HTTPS Verbindung fehlgeschlagen: $($head.Message)"
 }
-Write-Check -Status 'OK' -Name 'TLS' -Message 'TLS/HTTPS Handshake erfolgreich.'
+if ($skipCert) {
+    Write-Check -Status 'WARN' -Name 'TLS' -Message 'HTTPS erreichbar, Zertifikat aber NICHT geprueft (MACMON_SKIP_CERT_CHECK=true).'
+} else {
+    Write-Check -Status 'OK' -Name 'TLS' -Message 'TLS/HTTPS Handshake inkl. Zertifikatspruefung erfolgreich.'
+}
 
 # Check 4: MacMon login check
 $authHeaders = Get-MacmonAuthHeader
-$login = Invoke-MacmonLogin -Uri $env:MACMON_BASE -Headers $authHeaders -TimeoutSec $stressTimeoutSeconds
-if ($login.StatusCode -in 200, 404) {
+$login = Invoke-HttpProbe -Uri $macmonUri -Headers $authHeaders -TimeoutSec $stressTimeoutSeconds -SkipCert $skipCert
+if ($login.StatusCode -ge 200 -and $login.StatusCode -lt 300) {
     Write-Check -Status 'OK' -Name 'MacMon Login' -Message "Login-Check erfolgreich (HTTP $($login.StatusCode))."
+} elseif ($login.StatusCode -eq 404) {
+    Write-Check -Status 'WARN' -Name 'MacMon Login' -Message 'Server antwortet mit HTTP 404, Login damit nicht bestaetigt. MACMON_BASE pruefen.'
 } elseif ($login.StatusCode -in 401, 403) {
     Stop-WithCode -Code $EXIT_AUTH -Name 'MacMon Login' -Message "Authentifizierung fehlgeschlagen (HTTP $($login.StatusCode))."
+} elseif ($login.StatusCode -ge 300 -and $login.StatusCode -lt 400) {
+    Stop-WithCode -Code $EXIT_API -Name 'MacMon Login' -Message "API leitet weiter (HTTP $($login.StatusCode)). MACMON_BASE pruefen."
 } elseif ($login.StatusCode -eq 0 -or $login.StatusCode -ge 500) {
     Stop-WithCode -Code $EXIT_API -Name 'MacMon Login' -Message "API nicht gesund (HTTP $($login.StatusCode)). $($login.Message)"
 } else {
@@ -194,36 +217,39 @@ if ($login.StatusCode -in 200, 404) {
 }
 
 # Check 5: Graph API auth + endpoint
-$azLogin = Invoke-Az -AzArgs @(
-    'login', '--service-principal',
-    '-u', $env:AZURE_CLIENT_ID,
-    '-p', $env:AZURE_CLIENT_SECRET,
-    '--tenant', $env:AZURE_TENANT_ID,
-    '--allow-no-subscriptions'
-)
-if (-not $azLogin.Success) {
-    Stop-WithCode -Code $EXIT_GRAPH -Name 'Graph API' -Message "Azure Login fehlgeschlagen. $($azLogin.Output)"
+# Token im Prozess (kein 'az login'): kein Secret in der Befehlszeile, kein
+# veraendertes oder zurueckgelassenes Azure-CLI-Profil.
+try {
+    Connect-Graph
+} catch {
+    Stop-WithCode -Code $EXIT_GRAPH -Name 'Graph API' -Message "Azure Login fehlgeschlagen. $($_.Exception.Message)"
 }
 
-$graphUri = 'https://graph.microsoft.com/v1.0/deviceManagement/managedDevices?`$top=5&`$select=deviceName,lastSyncDateTime,wiFiMacAddress,ethernetMacAddress'
-$azGraph = Invoke-Az -AzArgs @('rest', '--method', 'GET', '--uri', $graphUri, '--output', 'json')
-if (-not $azGraph.Success) {
-    Stop-WithCode -Code $EXIT_GRAPH -Name 'Graph API' -Message "Graph Endpoint Test fehlgeschlagen. $($azGraph.Output)"
+$graphUri = 'https://graph.microsoft.com/v1.0/deviceManagement/managedDevices?$top=5&$select=deviceName,lastSyncDateTime,wiFiMacAddress,ethernetMacAddress'
+try {
+    $null = Invoke-GraphGet -Uri $graphUri
+} catch {
+    Stop-WithCode -Code $EXIT_GRAPH -Name 'Graph API' -Message "Graph Endpoint Test fehlgeschlagen. $($_.Exception.Message)"
 }
 Write-Check -Status 'OK' -Name 'Graph API' -Message 'Token und Endpoint-Test erfolgreich.'
 
 # Check 6: CSV header + MAC sample
+# Auf einer frischen Installation gibt es noch keinen Export (die CSV entsteht erst
+# durch intunes_download.ps1 bzw. run_all.ps1). Dann nur Hinweis, kein Abbruch.
 $csvPath = $env:INTUNE_CSV_PATH
-if (-not (Test-Path $csvPath)) {
-    Stop-WithCode -Code $EXIT_DATA -Name 'CSV' -Message "CSV nicht gefunden: $csvPath"
+if (-not (Test-Path -LiteralPath $csvPath -PathType Leaf)) {
+    Write-Check -Status 'WARN' -Name 'CSV' -Message "Noch keine CSV vorhanden ($csvPath). Wird beim ersten Export erzeugt; Pruefung uebersprungen."
+} else {
+$firstLine = Get-Content -LiteralPath $csvPath -TotalCount 1 -Encoding UTF8
+if ($null -eq $firstLine -or [string]::IsNullOrWhiteSpace([string]$firstLine)) {
+    Stop-WithCode -Code $EXIT_DATA -Name 'CSV' -Message "CSV ist leer (kein Header): $csvPath. Intune-Export erneut ausfuehren."
 }
-
-$firstLine = (Get-Content $csvPath -TotalCount 1 -Encoding UTF8).TrimEnd("`r")
+$firstLine = ([string]$firstLine).TrimEnd("`r")
 if ($firstLine -notin $validHeaders) {
     Stop-WithCode -Code $EXIT_DATA -Name 'CSV' -Message "Unerwarteter CSV-Header: $firstLine"
 }
 
-$sampleRows = Import-Csv -Path $csvPath -Encoding UTF8 | Select-Object -First 200
+$sampleRows = @(Import-Csv -LiteralPath $csvPath -Encoding UTF8 | Select-Object -First 200)
 if (-not $sampleRows -or $sampleRows.Count -eq 0) {
     Write-Check -Status 'WARN' -Name 'CSV' -Message 'CSV ist leer, Header aber gueltig.'
 } else {
@@ -237,39 +263,37 @@ if (-not $sampleRows -or $sampleRows.Count -eq 0) {
         Write-Check -Status 'OK' -Name 'CSV' -Message "Header gueltig, Stichprobe ok (Wi-Fi=$wifiCount, Ethernet=$ethCount, Rows=$($sampleRows.Count))."
     }
 }
+}
 
 # Check 7: short stress test
-$stressUri     = $env:MACMON_BASE
+if ($stressRequests -eq 0) {
+    Write-Check -Status 'WARN' -Name 'Stress' -Message 'Stresstest uebersprungen (DIAG_STRESS_REQUESTS=0).'
+} else {
+$stressUri     = $macmonUri
 $stressHeaders = $authHeaders
 $stressTimeout = $stressTimeoutSeconds
+$answeredDef   = ${function:Test-MacmonAnswered}.ToString()
+$probeDef      = ${function:Invoke-HttpProbe}.ToString()
 
 $stressResults = 1..$stressRequests | ForEach-Object -Parallel {
-    try {
-        $r = Invoke-WebRequest -UseBasicParsing -SkipCertificateCheck -Method Get -Uri $using:stressUri -Headers $using:stressHeaders -TimeoutSec $using:stressTimeout -ErrorAction Stop
-        [PSCustomObject]@{ Ok = $true; StatusCode = [int]$r.StatusCode; Message = '' }
-    } catch {
-        $statusCode = 0
-        $msg = [string]$_.Exception.Message
-        if ($_.Exception -is [Microsoft.PowerShell.Commands.HttpResponseException]) {
-            $statusCode = [int]$_.Exception.Response.StatusCode
-        } elseif ($msg -match '\((\d{3})\)') {
-            $statusCode = [int]$Matches[1]
-        }
-        [PSCustomObject]@{ Ok = $false; StatusCode = $statusCode; Message = $msg }
-    }
+    ${function:Test-MacmonAnswered} = $using:answeredDef
+    ${function:Invoke-HttpProbe} = $using:probeDef
+    $r = Invoke-HttpProbe -Uri $using:stressUri -Headers $using:stressHeaders -TimeoutSec $using:stressTimeout -SkipCert $using:skipCert
+    [PSCustomObject]@{ Ok = (Test-MacmonAnswered -StatusCode $r.StatusCode); StatusCode = $r.StatusCode; Message = $r.Message }
 } -ThrottleLimit $stressParallel
 
-$okCount   = ($stressResults | Where-Object { $_.Ok }).Count
-$failCount = ($stressResults | Where-Object { -not $_.Ok }).Count
+$okCount   = @($stressResults | Where-Object { $_.Ok }).Count
+$failCount = @($stressResults | Where-Object { -not $_.Ok }).Count
 
-$failPct = if ($stressRequests -eq 0) { 0 } else { [math]::Round(($failCount / [double]$stressRequests) * 100, 1) }
-if ($failPct -ge $stressFailThresholdPct) {
+$failPct = [math]::Round(($failCount / [double]$stressRequests) * 100, 1)
+if ($failCount -gt 0 -and $failPct -ge $stressFailThresholdPct) {
     Stop-WithCode -Code $EXIT_STRESS -Name 'Stress' -Message "Stresstest auffaellig: $failCount/$stressRequests fehlgeschlagen ($failPct%)."
 }
 if ($failCount -gt 0) {
     Write-Check -Status 'WARN' -Name 'Stress' -Message "Teilweise Fehler im Stresstest: $failCount/$stressRequests ($failPct%)."
 } else {
     Write-Check -Status 'OK' -Name 'Stress' -Message "Stresstest stabil: $okCount/$stressRequests erfolgreich."
+}
 }
 
 Write-Host '=== Preflight Diagnose Ende ===' -ForegroundColor Cyan

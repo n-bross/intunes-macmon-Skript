@@ -44,7 +44,7 @@ intunes-macmon-Skript/
 ├── macmon_upload.ps1                # Paralleler MacMon REST-Abgleich & Endpunkt-Erstellung
 ├── preflight_diagnose.ps1           # 7-stufige System-, TLS-, Auth- & Stress-Diagnose
 ├── test_ethernet_mac_download.ps1   # Analyse-Tool für List-vs-Detail Ethernet-MAC-Abdeckung
-├── common.ps1                       # Zentrales Logging, Config-Parser & Azure-CLI-Wrapper
+├── common.ps1                       # Zentrales Logging, Config-Parser & Graph-Hilfsfunktionen
 ├── pipeline_settings.env.example    # Dokumentierte Beispielkonfiguration
 └── ANLEITUNG_KUNDE.md               # Ausführliche Betriebs- und Einrichtungsdokumentation
 ```
@@ -56,7 +56,7 @@ intunes-macmon-Skript/
 ### 1. Voraussetzungen
 
 - **PowerShell 7.1+** (`pwsh`)
-- **Azure CLI** (`az`)
+- Azure CLI wird nicht mehr benötigt: Das Graph-Token wird direkt im Skript per Client-Credentials geholt (Secret erscheint in keiner Befehlszeile).
 - Azure App Registration (Service Principal) mit `DeviceManagementManagedDevices.Read.All` (Application Permission)
 
 ### 2. Konfiguration anlegen
@@ -71,6 +71,7 @@ Anschließend in `pipeline_settings.env` die Endpunkte und Service-Principal-Zug
 
 ```powershell
 # 1. Verbindung, Zertifikate, Berechtigungen & API-Stabilität prüfen
+#    (ohne vorhandene CSV wird der CSV-Check nur als Hinweis übersprungen)
 pwsh -File .\preflight_diagnose.ps1
 
 # 2. Gesamte Pipeline ausführen
