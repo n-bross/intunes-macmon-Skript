@@ -46,6 +46,7 @@ intunes-macmon-Skript/
 ├── test_ethernet_mac_download.ps1   # Analyse-Tool für List-vs-Detail Ethernet-MAC-Abdeckung
 ├── common.ps1                       # Zentrales Logging, Config-Parser & Graph-Hilfsfunktionen
 ├── pipeline_settings.env.example    # Dokumentierte Beispielkonfiguration
+├── tests/run_tests.ps1              # Selbsttests ohne Netz (pwsh -File .\tests\run_tests.ps1)
 └── ANLEITUNG_KUNDE.md               # Ausführliche Betriebs- und Einrichtungsdokumentation
 ```
 

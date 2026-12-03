@@ -1,8 +1,15 @@
 # Konfiguration mit echten Zugangsdaten – niemals einchecken!
+# Alle lokalen *.env (auch CONFIG_FILE-Overrides wie config.env); die Vorlage
+# pipeline_settings.env.example bleibt versioniert. Abweichend benannte
+# Override-Dateien gehoeren ausserhalb des Repos.
 pipeline_settings.env
+*.env
 
 # Laufzeit-Ausgaben
 logs/
+*.log
+*.lock
+*.tmp
 failed_uploads/
 *.csv
 *.zip

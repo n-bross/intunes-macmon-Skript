@@ -21,6 +21,7 @@ $requiredEnv = @(
 )
 
 $validHeaders = @(
+    'Device name,Last check-in,Wi-Fi MAC,EthernetMAC,Device ID',
     'Device name,Last check-in,Wi-Fi MAC,EthernetMAC',
     'Device name,Last check-in,Wi-Fi MAC,EthernetMac'
 )
@@ -75,10 +76,12 @@ function Import-ConfigFile {
         Stop-WithCode -Code $EXIT_CONFIG -Name 'Config' -Message "Konfiguration nicht gefunden: $Path"
     }
 
-    Get-Content -LiteralPath $Path | ForEach-Object {
-        if ($_ -match '^\s*([A-Za-z_]\w*)\s*=\s*"?([^"]*)"?\s*$') {
-            Set-Item -Path "env:$($Matches[1])" -Value $Matches[2]
-        }
+    # Gleicher Parser wie die Pipeline (common.ps1). Lesefehler (z.B. fehlende
+    # Rechte) oder ungueltige Zeilen → Exit-Code 10 statt generischem Abbruch.
+    try {
+        Import-Config $Path
+    } catch {
+        Stop-WithCode -Code $EXIT_CONFIG -Name 'Config' -Message "Konfiguration nicht lesbar: $($_.Exception.Message)"
     }
 }
 
@@ -107,12 +110,14 @@ function Get-IntSetting {
     return $value
 }
 
-# Gleiches Erfolgskriterium fuer Login-Check und Stresstest:
-# 2xx = Login bestaetigt; 404 = Server antwortet, Login aber nicht bestaetigt.
+# Erfolgskriterium fuer den Stresstest: 2xx mit JSON-Antwort (macmon-API).
+# 404 zaehlt nur, wenn schon der Login-Check 404 lieferte (dort als WARN gemeldet);
+# lieferte der Login 2xx, ist ein 404 unter Last ein Fehler.
 # Alles andere (0, 3xx, 401/403, 429, 5xx, ...) gilt als Fehler.
 function Test-MacmonAnswered {
-    param([int]$StatusCode)
-    return (($StatusCode -ge 200 -and $StatusCode -lt 300) -or $StatusCode -eq 404)
+    param([int]$StatusCode, [bool]$IsJson, [bool]$AcceptNotFound)
+    if ($StatusCode -ge 200 -and $StatusCode -lt 300) { return $IsJson }
+    return ($AcceptNotFound -and $StatusCode -eq 404)
 }
 
 # HTTP-Probe ohne Weiterleitungen. Liefert den echten HTTP-Status (auch 3xx/4xx/5xx)
@@ -132,10 +137,15 @@ function Invoke-HttpProbe {
     $resp = $null
     try { $resp = Invoke-WebRequest @webParams } catch { $probeErrors = @($_) }
     if ($resp -and $resp.StatusCode) {
-        return [PSCustomObject]@{ StatusCode = [int]$resp.StatusCode; Message = '' }
+        $isJson = $false
+        $content = [string]$resp.Content
+        if (-not [string]::IsNullOrWhiteSpace($content)) {
+            try { $null = $content | ConvertFrom-Json -ErrorAction Stop; $isJson = $true } catch { $isJson = $false }
+        }
+        return [PSCustomObject]@{ StatusCode = [int]$resp.StatusCode; Message = ''; IsJson = $isJson }
     }
     $msg = if ($probeErrors -and $probeErrors[0].Exception) { [string]$probeErrors[0].Exception.Message } else { 'Keine Antwort erhalten' }
-    return [PSCustomObject]@{ StatusCode = 0; Message = $msg }
+    return [PSCustomObject]@{ StatusCode = 0; Message = $msg; IsJson = $false }
 }
 
 Write-Host '=== Preflight Diagnose Start ===' -ForegroundColor Cyan
@@ -160,6 +170,9 @@ $diagWarnEthMissingPct  = Get-IntSetting -Name 'DIAG_WARN_ETH_MISSING_PCT'      
 $uriObj = $null
 if (-not [System.Uri]::TryCreate($env:MACMON_BASE.Trim(), [System.UriKind]::Absolute, [ref]$uriObj) -or $uriObj.Scheme -ne 'https') {
     Stop-WithCode -Code $EXIT_CONFIG -Name 'Config' -Message "MACMON_BASE muss eine absolute https://-URL sein: $($env:MACMON_BASE)"
+}
+if ($uriObj.Query -or $uriObj.Fragment -or $env:MACMON_BASE.Contains('?') -or $env:MACMON_BASE.Contains('#')) {
+    Stop-WithCode -Code $EXIT_CONFIG -Name 'Config' -Message "MACMON_BASE darf keine Query (?) und kein Fragment (#) enthalten: $($env:MACMON_BASE)"
 }
 $hostName = $uriObj.Host
 $port     = $uriObj.Port
@@ -203,7 +216,12 @@ if ($skipCert) {
 $authHeaders = Get-MacmonAuthHeader
 $login = Invoke-HttpProbe -Uri $macmonUri -Headers $authHeaders -TimeoutSec $stressTimeoutSeconds -SkipCert $skipCert
 if ($login.StatusCode -ge 200 -and $login.StatusCode -lt 300) {
-    Write-Check -Status 'OK' -Name 'MacMon Login' -Message "Login-Check erfolgreich (HTTP $($login.StatusCode))."
+    # Ein 2xx allein bestaetigt keinen Login (z.B. Anmeldeseite eines Proxys mit
+    # HTTP 200). Die macmon-API antwortet auf den geschuetzten Endpunkt mit JSON.
+    if (-not $login.IsJson) {
+        Stop-WithCode -Code $EXIT_API -Name 'MacMon Login' -Message "HTTP $($login.StatusCode), aber keine JSON-Antwort der macmon-API (Anmeldeseite/Proxy?). MACMON_BASE pruefen."
+    }
+    Write-Check -Status 'OK' -Name 'MacMon Login' -Message "Login-Check erfolgreich (HTTP $($login.StatusCode), JSON-Antwort)."
 } elseif ($login.StatusCode -eq 404) {
     Write-Check -Status 'WARN' -Name 'MacMon Login' -Message 'Server antwortet mit HTTP 404, Login damit nicht bestaetigt. MACMON_BASE pruefen.'
 } elseif ($login.StatusCode -in 401, 403) {
@@ -237,32 +255,39 @@ Write-Check -Status 'OK' -Name 'Graph API' -Message 'Token und Endpoint-Test erf
 # Auf einer frischen Installation gibt es noch keinen Export (die CSV entsteht erst
 # durch intunes_download.ps1 bzw. run_all.ps1). Dann nur Hinweis, kein Abbruch.
 $csvPath = $env:INTUNE_CSV_PATH
-if (-not (Test-Path -LiteralPath $csvPath -PathType Leaf)) {
+if (Test-Path -LiteralPath $csvPath -PathType Container) {
+    Stop-WithCode -Code $EXIT_CONFIG -Name 'CSV' -Message "INTUNE_CSV_PATH zeigt auf einen Ordner, nicht auf eine Datei: $csvPath"
+}
+if (-not (Test-Path -LiteralPath $csvPath)) {
     Write-Check -Status 'WARN' -Name 'CSV' -Message "Noch keine CSV vorhanden ($csvPath). Wird beim ersten Export erzeugt; Pruefung uebersprungen."
 } else {
-$firstLine = Get-Content -LiteralPath $csvPath -TotalCount 1 -Encoding UTF8
-if ($null -eq $firstLine -or [string]::IsNullOrWhiteSpace([string]$firstLine)) {
-    Stop-WithCode -Code $EXIT_DATA -Name 'CSV' -Message "CSV ist leer (kein Header): $csvPath. Intune-Export erneut ausfuehren."
-}
-$firstLine = ([string]$firstLine).TrimEnd("`r")
-if ($firstLine -notin $validHeaders) {
-    Stop-WithCode -Code $EXIT_DATA -Name 'CSV' -Message "Unerwarteter CSV-Header: $firstLine"
-}
-
-$sampleRows = @(Import-Csv -LiteralPath $csvPath -Encoding UTF8 | Select-Object -First 200)
-if (-not $sampleRows -or $sampleRows.Count -eq 0) {
-    Write-Check -Status 'WARN' -Name 'CSV' -Message 'CSV ist leer, Header aber gueltig.'
-} else {
-    $wifiCount = ($sampleRows | Where-Object { -not [string]::IsNullOrWhiteSpace($_.'Wi-Fi MAC') }).Count
-    $ethCount = ($sampleRows | Where-Object { -not [string]::IsNullOrWhiteSpace($_.'EthernetMAC') -or -not [string]::IsNullOrWhiteSpace($_.'EthernetMac') }).Count
-    $ethMissingPct = [math]::Round((($sampleRows.Count - $ethCount) / [double]$sampleRows.Count) * 100, 1)
-
-    if ($ethMissingPct -ge $diagWarnEthMissingPct) {
-        Write-Check -Status 'WARN' -Name 'CSV' -Message "Ethernet-MAC in Stichprobe haeufig leer ($ethMissingPct% von $($sampleRows.Count))."
-    } else {
-        Write-Check -Status 'OK' -Name 'CSV' -Message "Header gueltig, Stichprobe ok (Wi-Fi=$wifiCount, Ethernet=$ethCount, Rows=$($sampleRows.Count))."
+    try {
+        $firstLine = Get-Content -LiteralPath $csvPath -TotalCount 1 -Encoding UTF8 -ErrorAction Stop
+        $sampleRows = @(Import-Csv -LiteralPath $csvPath -Encoding UTF8 -ErrorAction Stop | Select-Object -First 200)
+    } catch {
+        Stop-WithCode -Code $EXIT_DATA -Name 'CSV' -Message "CSV nicht lesbar ($csvPath): $($_.Exception.Message)"
     }
-}
+    if ($null -eq $firstLine -or [string]::IsNullOrWhiteSpace([string]$firstLine)) {
+        Stop-WithCode -Code $EXIT_DATA -Name 'CSV' -Message "CSV ist leer (kein Header): $csvPath. Intune-Export erneut ausfuehren."
+    }
+    $firstLine = ([string]$firstLine).TrimEnd("`r")
+    if ($firstLine -notin $validHeaders) {
+        Stop-WithCode -Code $EXIT_DATA -Name 'CSV' -Message "Unerwarteter CSV-Header: $firstLine"
+    }
+
+    if (-not $sampleRows -or $sampleRows.Count -eq 0) {
+        Write-Check -Status 'WARN' -Name 'CSV' -Message 'CSV ist leer, Header aber gueltig.'
+    } else {
+        $wifiCount = ($sampleRows | Where-Object { -not [string]::IsNullOrWhiteSpace($_.'Wi-Fi MAC') }).Count
+        $ethCount = ($sampleRows | Where-Object { -not [string]::IsNullOrWhiteSpace($_.'EthernetMAC') -or -not [string]::IsNullOrWhiteSpace($_.'EthernetMac') }).Count
+        $ethMissingPct = [math]::Round((($sampleRows.Count - $ethCount) / [double]$sampleRows.Count) * 100, 1)
+
+        if ($ethMissingPct -ge $diagWarnEthMissingPct) {
+            Write-Check -Status 'WARN' -Name 'CSV' -Message "Ethernet-MAC in Stichprobe haeufig leer ($ethMissingPct% von $($sampleRows.Count))."
+        } else {
+            Write-Check -Status 'OK' -Name 'CSV' -Message "Header gueltig, Stichprobe ok (Wi-Fi=$wifiCount, Ethernet=$ethCount, Rows=$($sampleRows.Count))."
+        }
+    }
 }
 
 # Check 7: short stress test
@@ -274,12 +299,13 @@ $stressHeaders = $authHeaders
 $stressTimeout = $stressTimeoutSeconds
 $answeredDef   = ${function:Test-MacmonAnswered}.ToString()
 $probeDef      = ${function:Invoke-HttpProbe}.ToString()
+$acceptNotFound = ($login.StatusCode -eq 404)
 
 $stressResults = 1..$stressRequests | ForEach-Object -Parallel {
     ${function:Test-MacmonAnswered} = $using:answeredDef
     ${function:Invoke-HttpProbe} = $using:probeDef
     $r = Invoke-HttpProbe -Uri $using:stressUri -Headers $using:stressHeaders -TimeoutSec $using:stressTimeout -SkipCert $using:skipCert
-    [PSCustomObject]@{ Ok = (Test-MacmonAnswered -StatusCode $r.StatusCode); StatusCode = $r.StatusCode; Message = $r.Message }
+    [PSCustomObject]@{ Ok = (Test-MacmonAnswered -StatusCode $r.StatusCode -IsJson $r.IsJson -AcceptNotFound $using:acceptNotFound); StatusCode = $r.StatusCode; Message = $r.Message }
 } -ThrottleLimit $stressParallel
 
 $okCount   = @($stressResults | Where-Object { $_.Ok }).Count
