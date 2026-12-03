@@ -16,9 +16,9 @@ Assert-Env 'AZURE_TENANT_ID'
 Initialize-Logger $env:LOG_DIR 'test_ethernet_mac_download'
 $timer = [System.Diagnostics.Stopwatch]::StartNew()
 
-$top = if ($env:ETH_TEST_TOP -and $env:ETH_TEST_TOP -match '^\d+$') { [int]$env:ETH_TEST_TOP } else { 300 }
-if ($top -lt 1) { $top = 300 }
-$maxDetail = if ($env:ETH_TEST_MAX_DETAIL -and $env:ETH_TEST_MAX_DETAIL -match '^\d+$') { [int]$env:ETH_TEST_MAX_DETAIL } else { 500 }
+$top = Get-IntEnv -Name 'ETH_TEST_TOP' -Default 300 -Min 1
+# 0 = Detail-Abfragen abschalten
+$maxDetail = Get-IntEnv -Name 'ETH_TEST_MAX_DETAIL' -Default 500 -Min 0
 $reportFile = if ($env:ETH_TEST_REPORT_FILE) { $env:ETH_TEST_REPORT_FILE } else { Join-Path $scriptDir 'ethernet_mac_test_report.csv' }
 
 function Get-DeviceDetailEth {

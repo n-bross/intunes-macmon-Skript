@@ -86,6 +86,11 @@ AZURE_CLIENT_SECRET="<CLIENT_SECRET_VALUE>"
 | `FIRST_RUN`       | `true` = Vollexport aller Geräte, `false` = Delta der letzten X Stunden |
 | `HOURS_DEFAULT`   | Zeitfenster für Delta-Export (Standard: 24h)                            |
 | `MACMON_PARALLEL` | Anzahl gleichzeitiger API-Requests (Standard: 20)                       |
+| `INTUNE_FILTER_FIELD` | `enrolledDateTime` (Standard, nur neu eingerollte Geräte) oder `lastSyncDateTime` (auch bestehende Geräte mit Check-in im Zeitfenster, z.B. neue Ethernet-MAC) |
+
+Die Konfigurationsdatei akzeptiert nur Zeilen der Form `KEY=wert` oder `KEY="wert"`
+sowie Leerzeilen und `#`-Kommentare. Jede andere Zeile bricht mit Zeilennummer ab.
+`CONFIG_FILE` und `PIPELINE_RUN_ALL` dürfen nicht in der Datei stehen.
 
 **Sicherheitshinweis:** Keine echten Secrets in Git einchecken!
 
@@ -143,6 +148,14 @@ Laufzeit Uebersicht:
 $env:CONFIG_FILE = "C:\Pfad\zur\config.env"
 .\run_all.ps1
 ```
+
+Eine abweichende Config-Datei möglichst **außerhalb** des Projektordners ablegen.
+Im Projektordner sind nur `*.env`-Dateien per `.gitignore` geschützt.
+
+`run_all.ps1` stellt nach dem Lauf (auch bei Fehlern) die Umgebungsvariablen und das
+aktuelle Verzeichnis der aufrufenden PowerShell-Sitzung wieder her; Zugangsdaten
+bleiben so nicht in der Sitzung zurück. Export und Upload sperren die CSV über
+`<INTUNE_CSV_PATH>.lock`, damit sich überlappende Läufe nicht gegenseitig stören.
 
 ---
 
